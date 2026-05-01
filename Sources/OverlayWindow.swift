@@ -5,8 +5,9 @@ import Cocoa
 class OverlayWindow: NSWindow {
 
     var dimOpacity: CGFloat = 0.75 {
-        didSet { (contentView as? OverlayView)?.dimOpacity = dimOpacity }
+        didSet { overlayView?.dimOpacity = dimOpacity }
     }
+    private(set) var overlayView: OverlayView?
 
     init(screen: NSScreen) {
         super.init(
@@ -26,9 +27,38 @@ class OverlayWindow: NSWindow {
         self.isReleasedWhenClosed = false
         self.animationBehavior = .none
 
+        // Blur underlay: wrap NSVisualEffectView in a plain container so the
+        // CAShapeLayer mask is applied to the container's layer — setting mask
+        // directly on NSVisualEffectView's layer is ignored by AppKit.
+        let blurView = NSVisualEffectView(frame: screen.frame)
+        blurView.material = .underWindowBackground   // lightest available material
+        blurView.blendingMode = .behindWindow
+        blurView.state = .active
+        blurView.alphaValue = 0.4                    // keep blur very subtle
+        blurView.autoresizingMask = [.width, .height]
+
+        let blurContainer = NSView(frame: screen.frame)
+        blurContainer.wantsLayer = true
+        blurContainer.autoresizingMask = [.width, .height]
+        blurContainer.addSubview(blurView)
+
+        // The mask is updated each frame by OverlayView to match the dim path
+        let blurMask = CAShapeLayer()
+        blurMask.fillRule = .evenOdd
+        blurContainer.layer?.mask = blurMask
+
         let view = OverlayView(frame: screen.frame)
         view.dimOpacity = dimOpacity
-        self.contentView = view
+        view.blurMaskLayer = blurMask
+        view.autoresizingMask = [.width, .height]
+        overlayView = view
+
+        let container = NSView(frame: screen.frame)
+        container.wantsLayer = true
+        container.autoresizingMask = [.width, .height]
+        container.addSubview(blurContainer)
+        container.addSubview(view)
+        self.contentView = container
     }
 }
 
@@ -43,6 +73,8 @@ class OverlayView: NSView {
     var dimOpacity: CGFloat = 0.75 {
         didSet { if oldValue != dimOpacity { needsDisplay = true } }
     }
+    /// Kept in sync with the dim path so blur covers the same region.
+    weak var blurMaskLayer: CAShapeLayer?
 
     // Track the displayed frame for smooth animation
     private var displayedFrame: CGRect = .zero
@@ -109,6 +141,14 @@ class OverlayView: NSView {
         ctx.addPath(fullPath)
         ctx.setFillColor(NSColor.black.withAlphaComponent(dimOpacity).cgColor)
         ctx.fillPath(using: .evenOdd)
+
+        // Keep the blur mask in sync (same even-odd path, no animation needed on the layer)
+        if let mask = blurMaskLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            mask.path = fullPath
+            CATransaction.commit()
+        }
 
         // If still animating, request another redraw
         if hasWindow && displayedFrame != target {

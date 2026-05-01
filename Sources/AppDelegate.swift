@@ -147,7 +147,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let focusedFrame = getFocusedWindowFrame()
 
         for (screen, overlayWin) in overlayWindows {
-            guard let view = overlayWin.contentView as? OverlayView else { continue }
+            guard let view = overlayWin.overlayView else { continue }
             view.screenFrame = screen.frame
             view.focusedWindowFrame = focusedFrame
             view.needsDisplay = true
@@ -275,8 +275,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         overlayWindows.values.forEach { win in
             win.dimOpacity = val
-            (win.contentView as? OverlayView)?.dimOpacity = val
-            win.contentView?.needsDisplay = true
+            win.overlayView?.dimOpacity = val
+            win.overlayView?.needsDisplay = true
         }
 
         // Update checkmarks
