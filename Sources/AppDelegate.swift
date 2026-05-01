@@ -8,7 +8,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     var trackingTimer: Timer?
     var isEnabled: Bool = true
-    var dimOpacity: CGFloat = 0.30
+    var dimOpacity: CGFloat = 0.75
 
     // MARK: - Lifecycle
     func applicationDidFinishLaunching(_ notification: Notification) {
