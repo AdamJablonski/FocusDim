@@ -4,19 +4,19 @@ import Carbon.HIToolbox
 
 class AppDelegate: NSObject, NSApplicationDelegate {
 
+    // MARK: - Configuration
+    // Toggle hotkey: read from UserDefaults key "hotkey" (format: "opt+cmd+d").
+    // Override via: defaults write com.focusdim.app hotkey "ctrl+cmd+d"
+    // Supported modifiers: cmd, ctrl, shift, opt/alt.
+    static let defaultHotkey = "opt+cmd+d"
+    var isEnabled: Bool      = true    // whether dimming is active on launch
+    var dimOpacity: CGFloat  = 0.75   // dim darkness (0 = clear, 1 = black)
+
     // MARK: - Properties
     var overlayWindows: [NSScreen: OverlayWindow] = [:]
     var statusItem: NSStatusItem?
     var trackingTimer: Timer?
-    var isEnabled: Bool = true
-    var dimOpacity: CGFloat = 0.75
     var hotKeyRef: EventHotKeyRef?
-
-    // MARK: - Hotkey Config
-    // Read from UserDefaults key "hotkey" (or set via `defaults write com.focusdim.app hotkey "ctrl+cmd+d"`).
-    // Format: modifier tokens + key letter, e.g. "ctrl+cmd+d", "cmd+shift+f", "opt+cmd+x".
-    // Supported modifiers: cmd, ctrl, shift, opt/alt.
-    static let defaultHotkey = "opt+cmd+d"
 
     var hotkeyString: String {
         UserDefaults.standard.string(forKey: "hotkey") ?? AppDelegate.defaultHotkey

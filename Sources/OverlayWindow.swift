@@ -1,10 +1,17 @@
 import Cocoa
 
+// MARK: - Configuration
+private let windowCornerRadius: CGFloat  = 16    // cutout corner radius (pts)
+private let blurAlpha: CGFloat           = 0.4   // blur layer opacity (0 = none, 1 = full)
+private let defaultDimOpacity: CGFloat   = 0.75  // dim darkness (0 = clear, 1 = black)
+private let cutoutPadding: CGFloat       = 0.0   // extra space around focused window (pts; negative = expand)
+private let animationLerp: CGFloat       = 0.1  // cutout animation speed (0 = instant, 1 = no movement)
+
 // MARK: - OverlayWindow
 /// A borderless, click-through window that sits above all other windows.
 class OverlayWindow: NSWindow {
 
-    var dimOpacity: CGFloat = 0.75 {
+    var dimOpacity: CGFloat = defaultDimOpacity {
         didSet { overlayView?.dimOpacity = dimOpacity }
     }
     private(set) var overlayView: OverlayView?
@@ -17,8 +24,10 @@ class OverlayWindow: NSWindow {
             defer: false
         )
 
-        // Window configuration
-        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) + 1)
+        // Level just below popUpMenuWindow so menus (including our own status bar
+        // menu) always render above the overlay. Still above the Dock (~20) and
+        // menu bar extras (~25). ignoresMouseEvents keeps everything interactive.
+        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) - 1)
         self.isOpaque = false
         self.backgroundColor = .clear
         self.ignoresMouseEvents = true
@@ -34,7 +43,7 @@ class OverlayWindow: NSWindow {
         blurView.material = .underWindowBackground   // lightest available material
         blurView.blendingMode = .behindWindow
         blurView.state = .active
-        blurView.alphaValue = 0.4                    // keep blur very subtle
+        blurView.alphaValue = blurAlpha
         blurView.autoresizingMask = [.width, .height]
 
         let blurContainer = NSView(frame: screen.frame)
@@ -42,7 +51,10 @@ class OverlayWindow: NSWindow {
         blurContainer.autoresizingMask = [.width, .height]
         blurContainer.addSubview(blurView)
 
-        // The mask is updated each frame by OverlayView to match the dim path
+        // Mask the blur container with an even-odd CAShapeLayer so blur covers
+        // only the dimmed region and is excluded from the focused window cutout.
+        // No sublayers — any sublayer added to the mask layer is composited into
+        // the mask and would make the cutout area opaque, leaking blur through.
         let blurMask = CAShapeLayer()
         blurMask.fillRule = .evenOdd
         blurContainer.layer?.mask = blurMask
@@ -70,7 +82,7 @@ class OverlayView: NSView {
         didSet { if oldValue != focusedWindowFrame { needsDisplay = true } }
     }
     var screenFrame: CGRect = .zero
-    var dimOpacity: CGFloat = 0.75 {
+    var dimOpacity: CGFloat = defaultDimOpacity {
         didSet { if oldValue != dimOpacity { needsDisplay = true } }
     }
     /// Kept in sync with the dim path so blur covers the same region.
@@ -108,7 +120,7 @@ class OverlayView: NSView {
             if displayedFrame == .zero {
                 displayedFrame = target
             } else {
-                let t: CGFloat = 0.35
+                let t = animationLerp
                 displayedFrame = CGRect(
                     x: displayedFrame.minX + (target.minX - displayedFrame.minX) * t,
                     y: displayedFrame.minY + (target.minY - displayedFrame.minY) * t,
@@ -132,9 +144,10 @@ class OverlayView: NSView {
                 width: displayedFrame.width,
                 height: displayedFrame.height
             )
-            // Add a small padding so window borders are fully visible
-            let padded = localCutout.insetBy(dx: -2, dy: -2)
-            fullPath.addRect(padded)
+            // Pad slightly so window border is fully visible
+            let padded = localCutout.insetBy(dx: -cutoutPadding, dy: -cutoutPadding)
+            // Use probed system corner radius for the dim cutout path
+            fullPath.addRoundedRect(in: padded, cornerWidth: windowCornerRadius, cornerHeight: windowCornerRadius)
         }
 
         // Even-odd fill punches the cutout hole
@@ -142,13 +155,11 @@ class OverlayView: NSView {
         ctx.setFillColor(NSColor.black.withAlphaComponent(dimOpacity).cgColor)
         ctx.fillPath(using: .evenOdd)
 
-        // Keep the blur mask in sync (same even-odd path, no animation needed on the layer)
-        if let mask = blurMaskLayer {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            mask.path = fullPath
-            CATransaction.commit()
-        }
+        // Sync the even-odd path mask so blur covers only the dimmed region.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blurMaskLayer?.path = fullPath
+        CATransaction.commit()
 
         // If still animating, request another redraw
         if hasWindow && displayedFrame != target {
