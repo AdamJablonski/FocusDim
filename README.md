@@ -44,9 +44,35 @@ filled `CGPath` that punches a transparent hole exactly over that window.
 
 ## Keyboard Shortcut
 
-| Action | Shortcut |
-|--------|----------|
-| Toggle on/off | ⌘ ⇧ D |
+FocusDim registers a **system-wide global hotkey** that works from any app — no need to switch focus.
+
+| Action | Default shortcut |
+|--------|------------------|
+| Toggle on/off | ⌥ ⌘ D |
+
+### Changing the shortcut
+
+Run this command in Terminal (then relaunch FocusDim):
+
+```bash
+defaults write com.focusdim.app hotkey "opt+cmd+d"
+```
+
+**Format:** `modifier+modifier+key`  
+Supported modifiers: `cmd`, `ctrl`, `shift`, `opt` (also accepted: `alt`, `option`)  
+Key: any single letter or symbol (`a`–`z`, `0`–`9`, punctuation)
+
+**Examples:**
+```bash
+defaults write com.focusdim.app hotkey "ctrl+cmd+d"
+defaults write com.focusdim.app hotkey "cmd+shift+f"
+defaults write com.focusdim.app hotkey "opt+cmd+x"
+```
+
+To reset to the default:
+```bash
+defaults delete com.focusdim.app hotkey
+```
 
 ---
 

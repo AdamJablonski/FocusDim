@@ -1,5 +1,6 @@
 import Cocoa
 import ApplicationServices
+import Carbon.HIToolbox
 
 class AppDelegate: NSObject, NSApplicationDelegate {
 
@@ -9,19 +10,55 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var trackingTimer: Timer?
     var isEnabled: Bool = true
     var dimOpacity: CGFloat = 0.75
+    var hotKeyRef: EventHotKeyRef?
+
+    // MARK: - Hotkey Config
+    // Read from UserDefaults key "hotkey" (or set via `defaults write com.focusdim.app hotkey "ctrl+cmd+d"`).
+    // Format: modifier tokens + key letter, e.g. "ctrl+cmd+d", "cmd+shift+f", "opt+cmd+x".
+    // Supported modifiers: cmd, ctrl, shift, opt/alt.
+    static let defaultHotkey = "opt+cmd+d"
+
+    var hotkeyString: String {
+        UserDefaults.standard.string(forKey: "hotkey") ?? AppDelegate.defaultHotkey
+    }
+
+    /// Parse a string like "ctrl+cmd+d" into (keyCode, carbonModifiers, NSEventModifierFlags, displayKey).
+    func parseHotkey(_ s: String) -> (UInt32, UInt32, NSEvent.ModifierFlags, String)? {
+        let parts = s.lowercased().split(separator: "+").map(String.init)
+        guard let keyStr = parts.last, keyStr.count == 1, let scalar = keyStr.unicodeScalars.first else { return nil }
+        let modTokens = parts.dropLast()
+
+        var carbon: UInt32 = 0
+        var ns: NSEvent.ModifierFlags = []
+        for token in modTokens {
+            switch token {
+            case "cmd", "command":  carbon |= UInt32(cmdKey);     ns.insert(.command)
+            case "ctrl", "control": carbon |= UInt32(controlKey); ns.insert(.control)
+            case "shift":            carbon |= UInt32(shiftKey);   ns.insert(.shift)
+            case "opt", "alt", "option": carbon |= UInt32(optionKey); ns.insert(.option)
+            default: return nil
+            }
+        }
+
+        // Map letter to ANSI key code
+        let ansiMap: [Character: UInt32] = [
+            "a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,
+            "b":11,"q":12,"w":13,"e":14,"r":15,"y":16,"t":17,"1":18,"2":19,
+            "3":20,"4":21,"6":22,"5":23,"=":24,"9":25,"7":26,"-":27,"8":28,
+            "0":29,"]":30,"o":31,"u":32,"[":33,"i":34,"p":35,"l":37,"j":38,
+            "'":39,"k":40,";":41,"\\":42,",":43,"/":44,"n":45,"m":46,".":47
+        ]
+        guard let keyCode = ansiMap[Character(String(scalar))] else { return nil }
+        return (keyCode, carbon, ns, keyStr.uppercased())
+    }
 
     // MARK: - Lifecycle
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        requestAccessibilityPermissions()
+        setupGlobalHotkey()
         setupStatusBarMenu()
         setupOverlayWindows()
-
-        if AXIsProcessTrusted() {
-            startTracking()
-        } else {
-            waitForAccessibilityPermission()
-        }
+        startTracking()
 
         // React to screen configuration changes
         NotificationCenter.default.addObserver(
@@ -35,6 +72,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         trackingTimer?.invalidate()
         overlayWindows.values.forEach { $0.orderOut(nil) }
+        if let ref = hotKeyRef { UnregisterEventHotKey(ref) }
+    }
+
+    // MARK: - Global Hotkey (Carbon HIToolbox)
+    func setupGlobalHotkey() {
+        guard let (keyCode, carbonMods, _, _) = parseHotkey(hotkeyString) else {
+            NSLog("FocusDim: invalid hotkey string '%@', using default", hotkeyString)
+            return
+        }
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { (_, _, userData) -> OSStatus in
+                guard let ptr = userData else { return OSStatus(eventNotHandledErr) }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(ptr).takeUnretainedValue()
+                DispatchQueue.main.async { delegate.toggleEnabled() }
+                return noErr
+            },
+            1,
+            &eventType,
+            Unmanaged.passUnretained(self).toOpaque(),
+            nil
+        )
+        let hotkeyID = EventHotKeyID(signature: OSType(0x4644494D), id: UInt32(1))
+        RegisterEventHotKey(keyCode, carbonMods, hotkeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
     }
 
     // MARK: - Accessibility
@@ -63,7 +128,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         for screen in NSScreen.screens {
             let win = OverlayWindow(screen: screen)
             win.dimOpacity = dimOpacity
-            if isEnabled { win.orderFront(nil) }
+            if isEnabled { win.orderFrontRegardless() }
             overlayWindows[screen] = win
         }
     }
@@ -90,42 +155,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func getFocusedWindowFrame() -> CGRect {
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return .zero }
+        // Use CGWindowListCopyWindowInfo instead of NSWorkspace/AX so that
+        // transient changes in "frontmostApplication" (e.g. when a Carbon
+        // hotkey fires and briefly activates this process) never affect the result.
+        // Windows are returned in front-to-back Z-order; the first normal-layer
+        // window that doesn't belong to FocusDim is the focused window.
+        let myPID = Int32(ProcessInfo.processInfo.processIdentifier)
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return .zero }
 
-        // Don't dim when FocusDim itself is focused
-        if frontApp.bundleIdentifier == Bundle.main.bundleIdentifier { return .zero }
+        for info in list {
+            guard
+                let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                let pid   = info[kCGWindowOwnerPID as String] as? Int32, pid != myPID,
+                let bounds = info[kCGWindowBounds as String] as? [String: CGFloat]
+            else { continue }
 
-        let pid = frontApp.processIdentifier
-        let axApp = AXUIElementCreateApplication(pid)
+            let x = bounds["X"] ?? 0
+            let y = bounds["Y"] ?? 0
+            let w = bounds["Width"] ?? 0
+            let h = bounds["Height"] ?? 0
+            guard w > 100 && h > 100 else { continue } // skip tiny panels/popovers
 
-        var focusedWindowRef: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(
-            axApp,
-            kAXFocusedWindowAttribute as CFString,
-            &focusedWindowRef
-        )
-        guard result == .success, let axWindow = focusedWindowRef else { return .zero }
-
-        var positionRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-
-        AXUIElementCopyAttributeValue(axWindow as! AXUIElement, kAXPositionAttribute as CFString, &positionRef)
-        AXUIElementCopyAttributeValue(axWindow as! AXUIElement, kAXSizeAttribute as CFString, &sizeRef)
-
-        guard let posVal = positionRef, let sizeVal = sizeRef else { return .zero }
-
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-
-        // AXValue uses top-left screen origin (Quartz coordinates)
-        AXValueGetValue(posVal as! AXValue, AXValueType.cgPoint, &origin)
-        AXValueGetValue(sizeVal as! AXValue, AXValueType.cgSize, &size)
-
-        // Convert from Quartz top-left origin to AppKit bottom-left origin
-        let primaryScreenHeight = NSScreen.screens.first?.frame.height ?? 0
-        let cocoaY = primaryScreenHeight - origin.y - size.height
-
-        return CGRect(x: origin.x, y: cocoaY, width: size.width, height: size.height)
+            // CGWindowListCopyWindowInfo uses Quartz coords (top-left origin).
+            // Convert to AppKit coords (bottom-left origin).
+            let screenH = NSScreen.screens.first?.frame.height ?? 0
+            return CGRect(x: x, y: screenH - y - h, width: w, height: h)
+        }
+        return .zero
     }
 
     // MARK: - Status Bar
@@ -138,12 +195,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
 
-        // Toggle
-        let toggleItem = NSMenuItem(title: "Enable FocusDim", action: #selector(toggleEnabled), keyEquivalent: "d")
-        toggleItem.keyEquivalentModifierMask = [.command, .shift]
-        toggleItem.state = isEnabled ? .on : .off
-        toggleItem.tag = 1
-        menu.addItem(toggleItem)
+        // Toggle — label shows current hotkey
+        let hotkeyDisplay: String
+        let hotkeyEquiv: String
+        var hotkeyNSMods: NSEvent.ModifierFlags = []
+        if let (_, _, nsMods, key) = parseHotkey(hotkeyString) {
+            hotkeyNSMods = nsMods
+            hotkeyEquiv = key.lowercased()
+            let modStr = hotkeyString.lowercased()
+                .split(separator: "+").dropLast()
+                .map { t -> String in
+                    switch t {
+                    case "cmd", "command": return "⌘"
+                    case "ctrl", "control": return "⌃"
+                    case "shift": return "⇧"
+                    case "opt", "alt", "option": return "⌥"
+                    default: return String(t)
+                    }
+                }.joined() + key
+            hotkeyDisplay = hotkeyString  // shown in tooltip / accessibility
+            _ = hotkeyDisplay
+            let toggleItem = NSMenuItem(title: "Enable FocusDim  (\(modStr))", action: #selector(toggleEnabled), keyEquivalent: hotkeyEquiv)
+            toggleItem.keyEquivalentModifierMask = hotkeyNSMods
+            toggleItem.state = isEnabled ? .on : .off
+            toggleItem.tag = 1
+            menu.addItem(toggleItem)
+        } else {
+            let toggleItem = NSMenuItem(title: "Enable FocusDim", action: #selector(toggleEnabled), keyEquivalent: "")
+            toggleItem.state = isEnabled ? .on : .off
+            toggleItem.tag = 1
+            menu.addItem(toggleItem)
+        }
 
         menu.addItem(.separator())
 
@@ -177,7 +259,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         isEnabled.toggle()
 
         if isEnabled {
-            overlayWindows.values.forEach { $0.orderFront(nil) }
+            overlayWindows.values.forEach { $0.orderFrontRegardless() }
+            updateOverlay()
         } else {
             overlayWindows.values.forEach { $0.orderOut(nil) }
         }
